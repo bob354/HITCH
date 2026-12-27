@@ -154,7 +154,7 @@ def build_manifest(
         else:
             static_poses[name] = _round_list(np.r_[data.xpos[bid], data.xquat[bid]], 5)
 
-    hand = meta.get("hand") or ("dex3" if "left_hand_palm_link" in body_names else "rubber")
+    hand = meta.get("hand") or ("dex3" if "left_hand_thumb_0_link" in body_names else "rubber")
     scene_name = meta.get("scene") or spec.get("kind") or bridge.get("scene") or "unknown"
     seed = meta.get("seed")
     if seed is None:
