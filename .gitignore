@@ -21,3 +21,7 @@ MUJOCO_LOG.TXT
 /client/Builds/
 /client/*.csproj
 /client/*.sln
+/client/Assets/Resources/HitchMeshes/
+/client/Assets/Resources/HitchMeshes.meta
+/client/Assets/Resources/HitchMaterials/
+/client/Assets/Resources/HitchMaterials.meta

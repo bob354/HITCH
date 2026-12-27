@@ -1,31 +1,68 @@
-# HITCH Unity client
+# HITCH Unity VR Client
 
-The Linux machine runs the HITCH session and MuJoCo. The local Unity project reads the session's status and head-camera snapshots over the SSH forward at `http://127.0.0.1:18800`.
+Unity `6000.3.10f1` OpenXR PC VR + desktop viewer for HITCH simulations running on `3090-2` (`/home/anhtuan/vr_robotics/HITCH/server`).
 
-## Start a simulation
+- **Dynamic per-seed scenes (`Assets/Scenes/HitchVR.unity`):** Reconstructs any active HITCH `(scene, seed)` (`tabletop_pick`, `bimanual_pot`, `flat`) in 3D at 1:1 scale from the read-only VR pose bridge (`tcp://127.0.0.1:18801`). Switching seeds automatically rebuilds the room, furniture, objects, and G1 + Dex3-1/rubber hands.
+- **Movable robot ego view:** Floating WorldSpace window (VR) / draggable Picture-in-Picture panel (desktop) fed at 30–60 Hz by a local `640×400` (`64°` VFOV) ego camera matching HITCH's D455 mount pose.
 
-Run this in PowerShell from the HITCH repository root. The default SSH host is `3090-2`, with HITCH installed at `/home/anhtuan/vr_robotics/HITCH`. The remote checkout must be able to run `server/scripts/run`.
+## Quick Start
 
-```powershell
-.\client\Tools\Start-Hitch.ps1
-```
+### Option A — Watch HITCH-27B live (Web Studio + VR together)
 
-Wait for the session ID. Leave that terminal open and run this in another terminal:
-
-```powershell
-curl.exe --fail http://127.0.0.1:18800/health
-```
-
-The response includes the same session ID. Open `client/` in Unity `6000.3.10f1`, open `Assets/Scenes/HitchSession.unity`, and press **Play**. The viewer shows one snapshot at startup. **Refresh snapshot** fetches the current status and captures another image.
-
-Stop the simulation and tunnel with Ctrl+C in the launcher terminal.
-
-## Attach to an existing session
-
-Use the port printed when the remote session started. For a session on remote port `18801`, run:
+Run from the HITCH repository root in PowerShell:
 
 ```powershell
-.\client\Tools\Start-Hitch.ps1 -Attach -RemotePort 18801
+.\client\Tools\Start-Hitch.ps1 -Studio
 ```
 
-Use `-SshHost` to select a different SSH destination. Use `-RemoteRoot` to launch from a different checkout. If you pass `-LocalPort`, set **Session Url** on the scene's **HITCH Session** object to the matching localhost URL. In attach mode, stopping the launcher closes the tunnel and the remote session continues running.
+This forwards Web Studio (`http://127.0.0.1:18790`) and the Unity VR pose stream (`tcp://127.0.0.1:18801`). Open `client/` in Unity `6000.3.10f1`, open `Assets/Scenes/HitchVR.unity`, press **Play**, then pick any scene/seed in Web Studio and click **Run Live**.
+
+### Option B — Standalone simulation session
+
+```powershell
+.\client\Tools\Start-Hitch.ps1 -Scene tabletop_pick -Seed 0
+# or bimanual cooking pot:
+.\client\Tools\Start-Hitch.ps1 -Scene bimanual_pot -Seed 0
+```
+
+This starts `wbc.session.host` (`http://127.0.0.1:18800`) and `vr_bridge` (`tcp://127.0.0.1:18801`) together and stops both cleanly on `Ctrl+C`.
+
+### Attach to an existing remote session
+
+```powershell
+.\client\Tools\Start-Hitch.ps1 -Attach -RemotePort 18800 -RemoteVrPort 18801
+# or attach to an already-running Web Studio:
+.\client\Tools\Start-Hitch.ps1 -Studio -Attach
+```
+
+## Controls
+
+### VR Mode (press `F8` or launch with `-hitchVR` — Left Controller Only Required)
+
+| Input | Action |
+| --- | --- |
+| **Left Thumbstick** | Move horizontally relative to headset heading (slides along walls/furniture) |
+| **Left Aim + Hold Left Grip** *(on ego window)* | Grab and reposition the floating robot ego window in 3D space (release to pin) |
+| **Left Thumbstick Y** *(while holding ego window)* | Adjust window distance (`0.35 m – 4.5 m`) |
+| **Left Thumbstick Click** or **Y** | Recall the ego window in front of your current view |
+| **X** | Show / hide the ego window |
+| **Left Trigger** | Show / hide the stereo status HUD |
+| **`F8`** | Toggle OpenXR VR on / off |
+
+*(If the right controller is also held, right grip + right thumbstick Y can grab and distance-adjust the ego window as well.)*
+
+### Desktop Mode
+
+| Input | Action |
+| --- | --- |
+| **WASD** | Move horizontally |
+| **Hold Right Mouse + Move** | Look around |
+| **Left-Drag Ego Window** | Reposition the Picture-in-Picture ego monitor |
+| **`V`** | Show / hide ego window |
+| **`R`** | Reset viewpoint to the scene's default vantage point |
+| **`H`** | Show / hide status bar |
+| **`F8`** | Toggle OpenXR VR |
+
+## Rebuilding Baked Assets
+
+If G1 meshes or household textures in `server/assets/` change, run **HITCH → Build VR Assets & Scene** in Unity Editor (or batchmode `-executeMethod HitchAssetBuilder.BuildAll`).

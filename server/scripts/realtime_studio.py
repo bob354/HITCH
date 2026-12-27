@@ -34,6 +34,7 @@ from wbc.robot import eye as head
 from wbc.session import client
 from wbc_link_server.scenes import bimanual_pot, tabletop_pick
 from wbc_link_server.sensors.frame_ring import FrameRing
+from wbc_link_server.sensors.vr_bridge import VrBridgeServer
 
 PANEL_W, PANEL_H = 640, 400
 TOP_H = 38
@@ -1327,19 +1328,51 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def _vr_state_snapshot() -> dict:
+    with STATE.lock:
+        return {
+            "sim_dir": STATE.sim_dir,
+            "scene": STATE.scene_name,
+            "seed": STATE.seed,
+            "hand": STATE.hand_mode,
+            "instruction": STATE.instruction,
+            "eye_yaw": STATE.eye_yaw,
+            "eye_pitch": STATE.eye_pitch,
+            "phase": STATE.phase,
+            "detail": STATE.phase_detail,
+            "turn": STATE.turn,
+            "skills": list(STATE.active_skill_ids),
+        }
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=18790)
     p.add_argument("--fps", type=float, default=16.0)
+    p.add_argument("--vr-port", type=int, default=18801, help="TCP port for Unity VR pose bridge (0 to disable)")
     args = p.parse_args()
 
     render_worker = LiveRenderWorker(STATE, fps=args.fps)
     render_worker.start()
 
+    vr_bridge: VrBridgeServer | None = None
+    if args.vr_port > 0:
+        vr_bridge = VrBridgeServer(
+            host=args.host,
+            port=args.vr_port,
+            fps=30.0,
+            provider=_vr_state_snapshot,
+        ).start()
+        print(f"HITCH VR Pose Bridge listening on tcp://{args.host}:{vr_bridge.port}", flush=True)
+
     server = ThreadingHTTPServer((args.host, args.port), StudioHandler)
     print(f"HITCH Real-Time Studio listening on http://{args.host}:{args.port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if vr_bridge is not None:
+            vr_bridge.stop()
 
 
 if __name__ == "__main__":
