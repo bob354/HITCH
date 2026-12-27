@@ -15,7 +15,11 @@ Run from the HITCH repository root in PowerShell:
 .\client\Tools\Start-Hitch.ps1 -Studio
 ```
 
-This forwards Web Studio (`http://127.0.0.1:18790`) and the Unity VR pose stream (`tcp://127.0.0.1:18801`). Open `client/` in Unity `6000.3.10f1`, open `Assets/Scenes/HitchVR.unity`, press **Play**, then pick any scene/seed in Web Studio and click **Run Live**.
+This auto-loads HITCH-27B vLLM (`serve_hitch`, GPUs `2–5`) detached in the background if it isn't already running, waits until `:8000` is ready (~1 min on first launch, instant reuse on subsequent runs), then forwards Web Studio (`http://127.0.0.1:18790`) and the Unity VR pose stream (`tcp://127.0.0.1:18801`). Open `client/` in Unity `6000.3.10f1`, open `Assets/Scenes/HitchVR.unity`, press **Play**, then pick any scene/seed in Web Studio and click **Run Live**.
+
+- `Ctrl+C` stops Web Studio and closes the tunnel while keeping HITCH-27B loaded on `3090-2` for instant restarts.
+- Free GPUs `2–5` when done: `.\client\Tools\Start-Hitch.ps1 -StopModel`
+- Skip vLLM auto-load: `.\client\Tools\Start-Hitch.ps1 -Studio -NoModel`
 
 ### Option B — Standalone simulation session
 
