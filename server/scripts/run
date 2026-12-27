@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Run Python inside /home/anhtuan/vr_robotics/hitch_venv on 6x3090 (defaults to GPU 5 for MuJoCo, avoiding GPUs 0-1).
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE="/home/anhtuan/vr_robotics"
+
+export PATH="$BASE/hitch_venv/bin:$HOME/.local/bin:$PATH"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-5}"
+
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$ROOT/src:$ROOT/third_party/motion_tracking/sim2real/src"
+export PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+export XDG_CACHE_HOME="$ROOT/.cache"
+
+export MUJOCO_GL="${MUJOCO_GL:-egl}"
+if [[ "$MUJOCO_GL" == "egl" ]]; then
+  export MUJOCO_EGL_DEVICE_ID="${MUJOCO_EGL_DEVICE_ID:-5}"
+fi
+case "$MUJOCO_GL" in
+  egl | osmesa) export PYOPENGL_PLATFORM="$MUJOCO_GL" ;;
+  *) unset PYOPENGL_PLATFORM ;;
+esac
+
+exec "${WBC_PYTHON:-$BASE/hitch_venv/bin/python}" "$@"

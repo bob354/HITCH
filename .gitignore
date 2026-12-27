@@ -1,7 +1,9 @@
 .venv/
-.cache/
-/data/
-/third_party/
+/server/.venv/
+/server/.cache/
+/server/data/
+/server/third_party/
+/server/vision/build/
 __pycache__/
 *.pyc
 *.egg-info/
@@ -11,3 +13,11 @@ MUJOCO_LOG.TXT
 .env
 .env.*
 *.drawio
+/client/Library/
+/client/Logs/
+/client/Temp/
+/client/UserSettings/
+/client/obj/
+/client/Builds/
+/client/*.csproj
+/client/*.sln

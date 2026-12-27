@@ -1,0 +1,22 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <Style src="HitchSession.uss" />
+    <ui:VisualElement class="page">
+        <ui:VisualElement class="workspace">
+            <ui:VisualElement class="header">
+                <ui:VisualElement class="heading">
+                    <ui:Label text="HITCH" class="title" />
+                    <ui:Label name="endpoint" class="endpoint" />
+                </ui:VisualElement>
+                <ui:Button name="refresh" text="Refresh snapshot" />
+            </ui:VisualElement>
+            <ui:VisualElement class="viewer">
+                <ui:VisualElement name="camera" class="camera" />
+                <ui:Label name="camera-message" text="Waiting for the HITCH session" class="camera-message" />
+            </ui:VisualElement>
+            <ui:VisualElement class="footer">
+                <ui:Label name="connection" text="Connecting" class="connection" />
+                <ui:Label name="session" class="session" />
+            </ui:VisualElement>
+        </ui:VisualElement>
+    </ui:VisualElement>
+</ui:UXML>

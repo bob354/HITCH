@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# One-time setup on 6x3090: fetch the tracking controller and sync hitch_venv under /home/anhtuan/vr_robotics.
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE="/home/anhtuan/vr_robotics"
+export PATH="$HOME/.local/bin:$PATH"
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$BASE/.uv_python}"
+export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$BASE/hitch_venv}"
+
+CONTROLLER="$ROOT/third_party/motion_tracking"
+if [[ ! -f "$CONTROLLER/sim2real/src/deploy.py" ]]; then
+  git clone --depth 1 --branch sim-to-real-harness https://github.com/Axellwppr/motion_tracking.git "$CONTROLLER"
+fi
+exec uv sync --project "$ROOT" --locked --python-preference only-managed --python 3.10 "$@"

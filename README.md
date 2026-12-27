@@ -18,10 +18,15 @@ simulation and the real robot.
 
 ## Architecture
 
-![The processes of the harness and the interfaces between them](docs/architecture.png)
+![The processes of the harness and the interfaces between them](server/docs/architecture.png)
 
-The agent loop (or the `scripts/wbc` command line) talks to a **session**, which plans motion and records everything
-under `data/`. The session reaches the robot side through two HTTP servers: the **link server**, which feeds the
+Repository layout:
+
+- [`server/`](server/) — Python/MuJoCo simulation stack, WBC planner/session host, vLLM launcher, and real-robot bridge (Linux).
+- [`client/`](client/) — Unity 6 client and Windows PowerShell launcher ([`client/README.md`](client/README.md)).
+
+The agent loop (or the `server/scripts/wbc` command line) talks to a **session**, which plans motion and records everything
+under `server/data/`. The session reaches the robot side through two HTTP servers: the **link server**, which feeds the
 tracking controller, and the **camera server**. Only what is below them differs between simulation (a MuJoCo bridge
 and a simulated camera) and the real robot (the DDS bridge and the head camera).
 
@@ -30,16 +35,19 @@ and a simulated camera) and the real robot (the DDS bridge and the head camera).
 Requirements: Linux (x86-64 or aarch64), Git and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/Axellwppr/HITCH.git && cd HITCH
-scripts/setup    # clones the tracking controller into third_party/ and creates .venv (Python 3.10)
+git clone https://github.com/bob354/HITCH.git && cd HITCH/server
+scripts/setup    # clones the tracking controller into third_party/ and syncs the Python 3.10 environment
 ```
 
 ## Quick start
+
+Run commands from `server/`:
 
 Run the built-in task with a scripted model; no model server is needed. The command starts the simulation, opens a
 window on it, runs the episode and stops the simulation again.
 
 ```bash
+cd server
 scripts/agent run tabletop_pick --backend fake --viewer
 ```
 
@@ -47,8 +55,8 @@ The window needs a display; on a headless machine (a server, an SSH session) lea
 runs the same without it.
 
 With our model ([HITCH-27B on Hugging Face](https://huggingface.co/Axellwppr/HITCH)), serve it under the name `hitch` at
-`http://localhost:8000/v1` on a server with the OpenAI Responses API (for example vLLM; other servers:
-[model backends](docs/USAGE.md#model-backends)), then:
+`http://localhost:8000/v1` on a server with the OpenAI Responses API (for example vLLM via `server/scripts/serve_hitch`; other servers:
+[model backends](server/docs/USAGE.md#model-backends)), then:
 
 ```bash
 scripts/agent run tabletop_pick --backend hitch --seed 0 --viewer
@@ -74,7 +82,9 @@ scripts/wbc plan '{"walk": {"target": [0.3, 0]}}' && scripts/wbc execute && scri
 scripts/wbc close
 ```
 
-All commands: [docs/USAGE.md](docs/USAGE.md). The request format: [docs/REFERENCE.md](docs/REFERENCE.md).
+All commands: [server/docs/USAGE.md](server/docs/USAGE.md). The request format: [server/docs/REFERENCE.md](server/docs/REFERENCE.md).
+
+To view a remote simulation session in Unity on Windows, see the [Unity client setup](client/README.md).
 
 ## Real robot
 
@@ -82,7 +92,7 @@ All commands: [docs/USAGE.md](docs/USAGE.md). The request format: [docs/REFERENC
 emergency stop. The harness has no stop command: motion already queued plays to its end.**
 
 Supported: a G1 with rubber hands and a RealSense D455 on a two-axis head. The setup, the connections and the
-options are in [docs/REAL_ROBOT.md](docs/REAL_ROBOT.md); in short, on the robot computer:
+options are in [server/docs/REAL_ROBOT.md](server/docs/REAL_ROBOT.md); in short, on the robot computer (from `server/`):
 
 ```bash
 scripts/setup && scripts/robot build              # once; also the udev rule (REAL_ROBOT.md)
@@ -103,11 +113,12 @@ scripts/agent run my_task.md --backend hitch --vision http://127.0.0.1:18764
 
 | Document | Content |
 | --- | --- |
-| [docs/REAL_ROBOT.md](docs/REAL_ROBOT.md) | the real robot: hardware, start-up, depth repair, connecting, task files |
-| [docs/USAGE.md](docs/USAGE.md) | commands and options, simulation targets, task and episode files, model backends, environment variables |
-| [docs/REFERENCE.md](docs/REFERENCE.md) | the request a model sends, the execution rules, the refusal reasons and the feedback |
-| [vision/README.md](vision/README.md) | the head-camera server |
-| [scripts/lingbot/README.md](scripts/lingbot/README.md) | the depth-repair service |
+| [client/README.md](client/README.md) | Unity 6 client setup and Windows SSH tunnel launcher |
+| [server/docs/REAL_ROBOT.md](server/docs/REAL_ROBOT.md) | the real robot: hardware, start-up, depth repair, connecting, task files |
+| [server/docs/USAGE.md](server/docs/USAGE.md) | commands and options, simulation targets, task and episode files, model backends, environment variables |
+| [server/docs/REFERENCE.md](server/docs/REFERENCE.md) | the request a model sends, the execution rules, the refusal reasons and the feedback |
+| [server/vision/README.md](server/vision/README.md) | the head-camera server |
+| [server/scripts/lingbot/README.md](server/scripts/lingbot/README.md) | the depth-repair service |
 
 ## Citation
 

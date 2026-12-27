@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Serve HITCH-27B in bfloat16 from NVMe SSD across 4x RTX 3090 (GPUs 2,3,4,5 by default, avoiding GPUs 0-1) on 6x3090 using vLLM 0.31.0.
+set -euo pipefail
+BASE="/home/anhtuan/vr_robotics"
+VENV="$BASE/hitch_vllm_venv"
+MODEL_DIR="$BASE/HITCH_models/HITCH-27B"
+
+export CUDA_HOME="$VENV/cuda_home"
+export PATH="$VENV/bin:$CUDA_HOME/bin:$HOME/.local/bin:$PATH"
+
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-2,3,4,5}"
+
+export HF_HOME="$BASE/.cache/huggingface"
+export XDG_CACHE_HOME="$BASE/.cache"
+export VLLM_CACHE_ROOT="$BASE/.cache/vllm"
+export TORCHINDUCTOR_CACHE_DIR="$BASE/.cache/torchinductor"
+export TRITON_CACHE_DIR="$BASE/.cache/triton"
+export FLASHINFER_WORKSPACE_BASE="$BASE/.cache/flashinfer"
+export TMPDIR="$BASE/.tmp"
+mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE" "$TMPDIR"
+
+exec "$VENV/bin/vllm" serve "$MODEL_DIR" \
+  --served-model-name hitch \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --tensor-parallel-size 4 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.85 \
+  --max-model-len 262144 \
+  --max-num-seqs 4 \
+  --max-num-batched-tokens 8192 \
+  --limit-mm-per-prompt '{"image":512,"video":0}' \
+  --reasoning-parser qwen3 \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --default-chat-template-kwargs '{"preserve_thinking":true,"reasoning_effort":"medium"}' \
+  --enable-prefix-caching \
+  "$@"
