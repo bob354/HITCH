@@ -20,6 +20,7 @@ namespace Hitch.VR
         private HitchVrStream stream;
         private HitchSceneBuilder sceneBuilder;
         private HitchEgoWindow egoWindow;
+        private HitchGazeController gaze;
         private HitchVrHeadset xr;
 
         private LineRenderer pointerBeam;
@@ -33,6 +34,8 @@ namespace Hitch.VR
         private float simTime;
         private int turn;
         private string activeSkills = "";
+        private string gazeLockedBody = "";
+        private string gazeLockedLabel = "";
 
         private void Start()
         {
@@ -40,8 +43,11 @@ namespace Hitch.VR
             stream = GetComponent<HitchVrStream>();
             sceneBuilder = GetComponent<HitchSceneBuilder>();
             egoWindow = GetComponent<HitchEgoWindow>();
+            gaze = GetComponent<HitchGazeController>();
+            if (gaze == null) gaze = gameObject.AddComponent<HitchGazeController>();
 
             egoWindow.Init(eye);
+            gaze.Init(eye);
             CreatePointerBeam();
             stream.StartStream();
 
@@ -116,10 +122,30 @@ namespace Hitch.VR
 
             bool recall = vr && (left?.thumbstickClicked.wasPressedThisFrame == true || left?.secondaryButton.wasPressedThisFrame == true);
             if (vr && left?.primaryButton.wasPressedThisFrame == true) egoWindow.ToggleVisible();
-            if (vr && left?.triggerPressed.wasPressedThisFrame == true)
+
+            bool gazeActionPhase = phase == "waiting_for_gaze" || phase == "idle" || phase == "disconnected" ||
+                                   phase == "finished_ok" || phase == "finished_fail" ||
+                                   phase == "stopped" || phase == "error";
+            bool leftTrigger = vr && left?.triggerPressed.wasPressedThisFrame == true;
+            bool rightConfirm = vr && (right?.triggerPressed.wasPressedThisFrame == true || right?.primaryButton.wasPressedThisFrame == true);
+            bool desktopConfirm = !vr && (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return));
+            bool confirmOrStagePressed = desktopConfirm || rightConfirm || (leftTrigger && gazeActionPhase);
+
+            if (leftTrigger && !gazeActionPhase)
             {
                 hudVisible = !hudVisible;
                 xr.SetHudVisible(hudVisible);
+            }
+
+            if (Input.GetKeyDown(KeyCode.T) || (vr && right?.secondaryButton.wasPressedThisFrame == true))
+            {
+                gaze.ToggleDwell();
+                Notify(gaze.DwellEnabled ? "Gaze Dwell ON (hold 1.5s to confirm)" : "Gaze Dwell OFF (button confirm)");
+            }
+            if (Input.GetKeyDown(KeyCode.G) || (vr && right?.thumbstickClicked.wasPressedThisFrame == true))
+            {
+                gaze.ToggleDebugRays();
+                Notify(gaze.ShowDebugRays ? "Gaze Debug Rays ON" : "Gaze Debug Rays OFF");
             }
 
             egoWindow.TickUi(vr, eye, tracked, recall);
@@ -181,11 +207,22 @@ namespace Hitch.VR
                 MoveWithSliding(worldDelta, vr);
             }
 
+            // Update simulated head-gaze cone, visuals, dwell, and Studio confirmation/staging.
+            gaze.TickGaze(eye, sceneBuilder, phase, gazeLockedBody, confirmOrStagePressed);
+            if (gaze.ConsumeHttpNotice(out string gazeNotice))
+                Notify(gazeNotice);
+
             if (vr)
             {
-                string controls = egoWindow.Grabbing
-                    ? "Left Stick: Window Distance    Release Grip: Pin Window"
-                    : "Left Stick: Move    L-Grip on Window: Move Ego    Y / Click: Recall    X: Hide Ego    LT: HUD";
+                string controls;
+                if (egoWindow.Grabbing)
+                    controls = "Left Stick: Window Distance    Release Grip: Pin Window";
+                else if (phase == "waiting_for_gaze")
+                    controls = "Look at Ball + Trigger / A: Confirm & Pick    B: Toggle Dwell    R-Stick: Rays    X: Ego";
+                else if (gazeActionPhase)
+                    controls = "Trigger / A: Stage Seed 7 Gaze Demo    B: Dwell    L-Stick: Move    Y: Recall Ego";
+                else
+                    controls = "L-Stick: Move    L-Grip on Window: Move Ego    Y: Recall    X: Ego    LT: HUD    R-Stick: Rays";
                 xr.Display(tracked ? $"{BuildStatusText()}\n{controls}" : "Waiting for headset tracking...");
             }
         }
@@ -253,11 +290,20 @@ namespace Hitch.VR
                         activeSkills = string.Join(", ", sk.Values<string>());
                     else
                         activeSkills = "";
+
+                    string stInst = (string)st["instruction"];
+                    string stTpl = (string)st["instruction_template"];
+                    if (stInst != null || stTpl != null)
+                        sceneBuilder.UpdateInstructionMeta(stInst, stTpl);
+                    gazeLockedBody = (string)st["gaze_target_body"] ?? "";
+                    gazeLockedLabel = (string)st["gaze_target_label"] ?? "";
                 }
 
                 if (type == "standby")
                 {
                     egoWindow.ClearPose();
+                    gazeLockedBody = "";
+                    gazeLockedLabel = "";
                     return;
                 }
 
@@ -281,27 +327,36 @@ namespace Hitch.VR
         private string BuildStatusText()
         {
             if (!stream.Connected)
-                return $"Disconnected  ·  Waiting for {stream.host}:{stream.port} (run Start-Hitch.ps1)";
+                return $"Disconnected  ·  Waiting for {stream.host}:{stream.port} (run Start-Hitch.ps1 -Studio)";
             if (Time.unscaledTime < noticeUntil)
                 return notice;
             if (!sceneBuilder.HasScene)
                 return $"Connected  ·  {phase}  ·  {phaseDetail}";
 
-            string head = $"{sceneBuilder.SceneName} (seed {sceneBuilder.Seed}, {sceneBuilder.HandMode})  ·  t={simTime:0.0}s";
+            string head = $"{sceneBuilder.SceneName} (seed {sceneBuilder.Seed}, {sceneBuilder.HandMode})  ·  t={simTime:0.0}s  ·  {phase}";
             if (turn > 0) head += $"  ·  Turn {turn}";
             if (!string.IsNullOrEmpty(activeSkills)) head += $"  [{activeSkills}]";
 
+            string gazeSummary = gaze != null ? gaze.BuildGazeHudSummary(phase, gazeLockedLabel) : "";
+            if (phase == "waiting_for_gaze" && !string.IsNullOrEmpty(gazeSummary))
+                return $"{head}\n{gazeSummary}";
+
             string detail = !string.IsNullOrEmpty(phaseDetail) ? phaseDetail : sceneBuilder.Instruction;
             if (detail.Length > 92) detail = detail.Substring(0, 91) + "…";
+            if (!string.IsNullOrEmpty(gazeSummary))
+                return string.IsNullOrEmpty(detail) ? $"{head}\n{gazeSummary}" : $"{head}\n{detail}\n{gazeSummary}";
             return string.IsNullOrEmpty(detail) ? head : $"{head}\n{detail}";
         }
 
         private void OnGUI()
         {
             if (xr != null || !hudVisible) return;
-            float width = Mathf.Min(Screen.width - 24f, 980f);
-            string footer = "WASD: Move    RMB: Look    Drag Ego: Reposition    V: Toggle Ego    R: Reset View    H: HUD    F8: VR";
-            GUI.Box(new Rect((Screen.width - width) * 0.5f, Screen.height - 76f, width, 64f), $"{BuildStatusText()}\n{footer}");
+            float width = Mathf.Min(Screen.width - 24f, 1040f);
+            string actionHint = phase == "waiting_for_gaze"
+                ? "Space/Enter: Confirm Gaze & Run"
+                : "Space/Enter: Stage Seed 7 Gaze";
+            string footer = $"WASD: Move    RMB: Look    {actionHint}    T: Dwell    G: Rays    V: Ego    R: Reset    H: HUD    F8: VR";
+            GUI.Box(new Rect((Screen.width - width) * 0.5f, Screen.height - 104f, width, 92f), $"{BuildStatusText()}\n{footer}");
         }
 
         private void OnDestroy()

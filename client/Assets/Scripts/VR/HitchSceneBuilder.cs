@@ -11,10 +11,13 @@ namespace Hitch.VR
     /// </summary>
     public sealed class HitchSceneBuilder : MonoBehaviour
     {
+        public const int InteractableLayer = 27;
         public const int RobotHeadLayer = 28;
         public const int OverlayLayer = 29;
 
         private readonly Dictionary<string, Transform> bodies = new Dictionary<string, Transform>();
+        private readonly Dictionary<string, HitchInteractable> interactableMap = new Dictionary<string, HitchInteractable>();
+        private readonly List<HitchInteractable> interactables = new List<HitchInteractable>();
         private readonly Dictionary<string, Mesh> meshCache = new Dictionary<string, Mesh>();
         private readonly Dictionary<string, Texture2D> textureCache = new Dictionary<string, Texture2D>();
         private readonly List<Object> runtimeAssets = new List<Object>();
@@ -28,7 +31,9 @@ namespace Hitch.VR
         public int Seed { get; private set; }
         public string HandMode { get; private set; } = "";
         public string Instruction { get; private set; } = "";
+        public string InstructionTemplate { get; private set; } = "";
         public bool HasScene => simRoot != null;
+        public IReadOnlyList<HitchInteractable> Interactables => interactables;
 
         public Vector3 DefaultStartPosition { get; private set; } = new Vector3(-1.35f, 1.55f, -1.65f);
         public Quaternion DefaultStartRotation { get; private set; } = Quaternion.LookRotation(new Vector3(0.55f, -0.35f, 0.75f), Vector3.up);
@@ -48,6 +53,7 @@ namespace Hitch.VR
             Seed = (int?)manifest["seed"] ?? 0;
             HandMode = (string)manifest["hand"] ?? "";
             Instruction = (string)manifest["instruction"] ?? "";
+            InstructionTemplate = (string)manifest["instruction_template"] ?? "";
 
             simRoot = new GameObject($"HitchSimulation ({SceneName} seed {Seed})");
             var worldNode = new GameObject("world").transform;
@@ -83,6 +89,29 @@ namespace Hitch.VR
                 }
             }
 
+            if (manifest["objects"] is JArray objList)
+            {
+                foreach (JObject obj in objList)
+                {
+                    string bodyName = (string)obj["body"];
+                    if (string.IsNullOrEmpty(bodyName)) continue;
+                    if (!bodies.TryGetValue(bodyName, out var t))
+                    {
+                        var go = new GameObject(bodyName);
+                        go.transform.SetParent(simRoot.transform, false);
+                        t = go.transform;
+                        bodies[bodyName] = t;
+                    }
+                    string label = (string)obj["label"] ?? bodyName;
+                    string colorName = (string)obj["color"] ?? "";
+                    string shapeName = (string)obj["shape"] ?? "";
+                    Color baseCol = obj["rgba"] is JArray rgba && rgba.Count >= 4
+                        ? HitchCoordinates.ReadColor(rgba)
+                        : Color.white;
+                    RegisterInteractable(t, bodyName, label, colorName, shapeName, baseCol);
+                }
+            }
+
             Vector2 wallX = new Vector2(-4.1f, 4.1f);
             Vector2 wallY = new Vector2(-4.1f, 4.1f);
             bool hasWalls = false;
@@ -114,6 +143,32 @@ namespace Hitch.VR
                     ApplyTransform(t, pair.Value);
                 }
             }
+        }
+
+        public void UpdateInstructionMeta(string instruction, string instructionTemplate)
+        {
+            if (!string.IsNullOrEmpty(instruction))
+                Instruction = instruction;
+            if (instructionTemplate != null)
+                InstructionTemplate = instructionTemplate;
+        }
+
+        private HitchInteractable RegisterInteractable(Transform bodyTransform, string bodyName, string label, string colorName, string shapeName, Color baseColor)
+        {
+            if (interactableMap.TryGetValue(bodyName, out var existing))
+                return existing;
+            var rb = bodyTransform.GetComponent<Rigidbody>();
+            if (rb == null)
+            {
+                rb = bodyTransform.gameObject.AddComponent<Rigidbody>();
+                rb.isKinematic = true;
+                rb.useGravity = false;
+            }
+            var comp = bodyTransform.gameObject.AddComponent<HitchInteractable>();
+            comp.Initialize(bodyName, label, colorName, shapeName, baseColor);
+            interactableMap[bodyName] = comp;
+            interactables.Add(comp);
+            return comp;
         }
 
         public bool TryGetBodyPosition(string name, out Vector3 position)
@@ -158,9 +213,15 @@ namespace Hitch.VR
 
             bool isWall = geomName.StartsWith("room_wall_");
             bool isStaticCollider = isWall || staticBodyNames.Contains(bodyName);
+            bool isInteractable = interactableMap.TryGetValue(bodyName, out var interactable);
+            if (!isInteractable && bodyName.StartsWith("item_") && !staticBodyNames.Contains(bodyName))
+            {
+                interactable = RegisterInteractable(parent, bodyName, bodyName, "", type, color);
+                isInteractable = true;
+            }
             int targetLayer = (bodyName == "torso_link" && (geomName == "head_link" || (string)geom["mesh"] == "head_link"))
                 ? RobotHeadLayer
-                : 0;
+                : (isInteractable ? InteractableLayer : 0);
 
             if (type == "plane")
             {
@@ -185,12 +246,18 @@ namespace Hitch.VR
                 go.AddComponent<MeshFilter>().sharedMesh = mesh;
                 var mr = go.AddComponent<MeshRenderer>();
                 mr.sharedMaterial = CreateMaterial(color, matKey, Vector2.one, metallic: 0.15f, smoothness: 0.42f);
+                if (isInteractable)
+                {
+                    var mc = go.AddComponent<MeshCollider>();
+                    mc.sharedMesh = mesh;
+                    interactable.RegisterGeomRenderer(mr);
+                }
                 return;
             }
 
             if (type == "capsule")
             {
-                SpawnCapsule(parent, geomName, localPos, localRot, rawSize.x, rawSize.y, color, targetLayer);
+                SpawnCapsule(parent, geomName, localPos, localRot, rawSize.x, rawSize.y, color, targetLayer, isInteractable, interactable);
                 return;
             }
 
@@ -224,16 +291,18 @@ namespace Hitch.VR
             item.transform.localScale = scale;
 
             var col = item.GetComponent<Collider>();
-            if (col != null && !isStaticCollider)
+            if (col != null && !isStaticCollider && !isInteractable)
                 Destroy(col);
 
             var renderer = item.GetComponent<MeshRenderer>();
             renderer.sharedMaterial = CreateMaterial(color, matKey, uvScale, metallic: 0.04f, smoothness: isWall ? 0.12f : 0.28f);
             if (isWall)
                 renderer.shadowCastingMode = ShadowCastingMode.Off;
+            if (isInteractable)
+                interactable.RegisterGeomRenderer(renderer);
         }
 
-        private void SpawnCapsule(Transform parent, string name, Vector3 pos, Quaternion rot, float radius, float halfLen, Color color, int layer)
+        private void SpawnCapsule(Transform parent, string name, Vector3 pos, Quaternion rot, float radius, float halfLen, Color color, int layer, bool keepCollider, HitchInteractable interactable)
         {
             var container = new GameObject(name);
             container.layer = layer;
@@ -251,8 +320,10 @@ namespace Hitch.VR
                 go.transform.localPosition = p;
                 go.transform.localScale = s;
                 var c = go.GetComponent<Collider>();
-                if (c != null) Destroy(c);
-                go.GetComponent<MeshRenderer>().sharedMaterial = mat;
+                if (c != null && !keepCollider) Destroy(c);
+                var mr = go.GetComponent<MeshRenderer>();
+                mr.sharedMaterial = mat;
+                if (interactable != null) interactable.RegisterGeomRenderer(mr);
             }
 
             Part(PrimitiveType.Cylinder, "Shaft", Vector3.zero, new Vector3(2f * radius, halfLen, 2f * radius));
@@ -393,6 +464,8 @@ namespace Hitch.VR
         public void ClearScene()
         {
             bodies.Clear();
+            interactableMap.Clear();
+            interactables.Clear();
             if (simRoot != null)
             {
                 Destroy(simRoot);

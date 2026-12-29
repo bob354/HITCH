@@ -225,14 +225,19 @@ def make_scene(seed=0):
             local = rotation(-source["yaw"]) @ (where - np.asarray(source["center"]))
             keep_out = tuple((local[k] + lo, local[k] + hi) for k, (lo, hi) in enumerate(HAND_ROOM))
         yaw = source["yaw"] + (rng.uniform(-SQUARE, SQUARE) if family in ("cube", "box") else 0.0)
+        color_name = colors[len(items)]
+        noun = NOUNS[family]
         item = {
             "name": f"item_{len(items)}",
+            "label": f"{color_name} {noun}",
+            "color": color_name,
+            "shape": noun,
             "type": kind,
             "pos": [*map(float, where), source["height"] + height / 2 + 0.002],
             "size": [float(v) for v in size],
             "mass": float(rng.uniform(0.05, 0.30)),
             "dynamic": True,
-            "rgba": COLORS[colors[len(items)]],
+            "rgba": COLORS[color_name],
             "friction": [0.8, 0.005, 0.0001],
             "condim": 4,
             "yaw": float(yaw),

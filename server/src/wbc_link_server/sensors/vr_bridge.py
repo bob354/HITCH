@@ -45,6 +45,76 @@ GEOM_TYPES = {
 }
 VISUAL_GROUPS = (0, 1, 2)
 
+_KNOWN_COLORS: dict[str, tuple[float, float, float]] = {
+    "red": (0.85, 0.10, 0.10),
+    "blue": (0.10, 0.30, 0.85),
+    "green": (0.10, 0.60, 0.20),
+    "yellow": (0.95, 0.80, 0.10),
+    "purple": (0.50, 0.20, 0.70),
+    "orange": (0.90, 0.33, 0.02),
+    "cyan": (0.05, 0.70, 0.75),
+    "pink": (0.95, 0.45, 0.65),
+    "black": (0.08, 0.08, 0.09),
+}
+
+
+def _nearest_color_name(rgba: list[float] | tuple[float, ...] | None) -> str:
+    if not rgba or len(rgba) < 3:
+        return ""
+    r, g, b = float(rgba[0]), float(rgba[1]), float(rgba[2])
+    best_name, best_dist = "", float("inf")
+    for name, (cr, cg, cb) in _KNOWN_COLORS.items():
+        d = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+        if d < best_dist:
+            best_name, best_dist = name, d
+    return best_name if best_dist <= 0.25 else ""
+
+
+def _infer_shape_noun(obj: dict) -> str:
+    kind = str(obj.get("type") or "")
+    size = obj.get("size") or []
+    if kind == "sphere":
+        return "ball"
+    if kind == "cylinder":
+        return "cylinder"
+    if kind == "box":
+        if len(size) >= 3 and (max(size[:3]) - min(size[:3])) < 1e-3:
+            return "cube"
+        return "box"
+    return kind or "object"
+
+
+def _extract_interactables(spec: dict) -> list[dict]:
+    """Build semantic metadata for interactable scene objects (e.g. item_0 -> 'red ball')."""
+    out: list[dict] = []
+    kind = str(spec.get("kind") or "")
+    for obj in spec.get("objects") or []:
+        if not isinstance(obj, dict):
+            continue
+        body = str(obj.get("name") or "")
+        if not body:
+            continue
+        rgba = list(obj.get("rgba") or [0.8, 0.8, 0.8, 1.0])
+        if kind == "bimanual_pot" and body == "item_0":
+            color = str(obj.get("color") or "red")
+            shape = str(obj.get("shape") or "cooking pot")
+            label = str(obj.get("label") or "red two-handled cooking pot")
+            rgba = [0.80, 0.19, 0.13, 1.0]
+        else:
+            color = str(obj.get("color") or _nearest_color_name(rgba))
+            shape = str(obj.get("shape") or _infer_shape_noun(obj))
+            label = str(obj.get("label") or f"{color} {shape}".strip())
+        out.append(
+            {
+                "body": body,
+                "label": label,
+                "color": color,
+                "shape": shape,
+                "rgba": _round_list(rgba[:4], 4),
+            }
+        )
+    return out
+
 
 def _encode(payload: dict) -> bytes:
     return json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -160,6 +230,8 @@ def build_manifest(
     if seed is None:
         seed = spec.get("seed", bridge.get("seed", 0))
     instruction = meta.get("instruction") or spec.get("task", {}).get("instruction", "")
+    instruction_template = meta.get("instruction_template") or ""
+    interactables = _extract_interactables(spec)
     walls = spec.get("walls")
     if walls is None and any(g["name"].startswith("room_wall_") for g in geoms):
         walls = [[-4.1, 4.1], [-4.1, 4.1]]
@@ -171,6 +243,8 @@ def build_manifest(
         "seed": int(seed),
         "hand": str(hand),
         "instruction": str(instruction),
+        "instruction_template": str(instruction_template),
+        "objects": interactables,
         "walls": walls,
         "bodies": all_bodies,
         "static_poses": static_poses,
@@ -502,6 +576,10 @@ class VrBridgeServer:
                 "detail": str(meta.get("detail") or ""),
                 "turn": int(meta.get("turn") or 0),
                 "skills": list(meta.get("skills") or []),
+                "instruction": str(meta.get("instruction") or ""),
+                "instruction_template": str(meta.get("instruction_template") or ""),
+                "gaze_target_body": str(meta.get("gaze_target_body") or ""),
+                "gaze_target_label": str(meta.get("gaze_target_label") or ""),
             }
             packet = _encode(
                 {

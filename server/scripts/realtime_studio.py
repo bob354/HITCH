@@ -58,6 +58,66 @@ def wrap_angle_deg(a: float) -> float:
     return (a + 180.0) % 360.0 - 180.0
 
 
+DEICTIC_RE = re.compile(r"\b(?:the\s+)?this\b", re.IGNORECASE)
+DEFAULT_GAZE_DEMO_INSTRUCTION = (
+    "Take the this from the long counter with one hand; you do not need to put it anywhere"
+)
+
+
+def has_deictic_this(text: str) -> bool:
+    return bool(DEICTIC_RE.search(text or ""))
+
+
+def resolve_deictic_instruction(template: str, label: str) -> str:
+    clean = (label or "").strip()
+    if not clean or not has_deictic_this(template):
+        return template
+
+    def _repl(match: re.Match) -> str:
+        phrase = f"the {clean}"
+        return phrase[0].upper() + phrase[1:] if match.start() == 0 else phrase
+
+    return DEICTIC_RE.sub(_repl, template, count=1)
+
+
+def _patch_scene_spec_for_gaze(sim_dir: Path | None, resolved_instruction: str, target_body: str) -> None:
+    """Atomically update scene_spec.json so ground-truth scenes.success verifies the gaze-selected item."""
+    if sim_dir is None:
+        return
+    spec_path = sim_dir / "scene_spec.json"
+    if not spec_path.is_file():
+        return
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    spec.setdefault("task", {})["instruction"] = resolved_instruction
+    task_spec = spec.get("task_spec")
+    if isinstance(task_spec, dict) and target_body:
+        matched = next(
+            (o for o in (spec.get("objects") or []) if isinstance(o, dict) and o.get("name") == target_body),
+            None,
+        )
+        if matched is not None:
+            task_spec["item"] = target_body
+            kind = str(matched.get("type") or "")
+            size = matched.get("size") or []
+            if kind == "sphere" and len(size) >= 1:
+                task_spec["item_height"] = float(2.0 * size[0])
+            elif kind == "cylinder" and len(size) >= 2:
+                task_spec["item_height"] = float(2.0 * size[1])
+            elif kind == "box" and len(size) >= 3:
+                task_spec["item_height"] = float(2.0 * size[2])
+            if matched.get("shape"):
+                task_spec["item_family"] = str(matched["shape"])
+        low = resolved_instruction.lower()
+        if "do not need to put it anywhere" in low or ("hold it" in low and "into" not in low and "onto" not in low):
+            task_spec["goal"] = "pick"
+    tmp = spec_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    tmp.replace(spec_path)
+
+
 class StudioState:
     """Thread-safe shared state between the agent runner, MuJoCo renderer, and HTTP server."""
 
@@ -89,6 +149,7 @@ class StudioState:
             except Exception:
                 pass
 
+        self.gaze_event = threading.Event()
         self.reset_episode_state()
         self.runner_thread: threading.Thread | None = None
         self.stop_requested: bool = False
@@ -103,6 +164,10 @@ class StudioState:
         self.seed: int = 0
         self.paused_mode: bool = True
         self.instruction: str = ""
+        self.instruction_template: str = ""
+        self.gaze_live: dict | None = None
+        self.gaze_locked: dict | None = None
+        self.gaze_event.clear()
         self.episode_id: str = ""
         self.session_url: str | None = None
         self.sim_dir: Path | None = None
@@ -150,6 +215,9 @@ class StudioState:
                 "seed": self.seed,
                 "paused_mode": self.paused_mode,
                 "instruction": self.instruction,
+                "instruction_template": self.instruction_template,
+                "gaze_live": self.gaze_live,
+                "gaze_locked": self.gaze_locked,
                 "episode_id": self.episode_id,
                 "turn": self.turn,
                 "sim_time": round(self.sim_time, 2),
@@ -553,7 +621,13 @@ def decompose_tool_call(turn: int, call_name: str, args: dict, state: StudioStat
 
 
 def run_live_episode(
-    scene_name: str, hand_mode: str, seed: int, custom_instruction: str, paused_mode: bool, backend_name: str
+    scene_name: str,
+    hand_mode: str,
+    seed: int,
+    custom_instruction: str,
+    paused_mode: bool,
+    backend_name: str,
+    wait_for_gaze: bool = False,
 ) -> None:
     """Background worker executing one live HITCH episode with full skill instrumentation."""
     if scene_name not in ("bimanual_pot", "tabletop_pick"):
@@ -599,9 +673,40 @@ def run_live_episode(
             STATE.session_url = started_session
             STATE.sim_dir = sim_dir
             STATE.instruction = scene_inst
+            STATE.instruction_template = scene_inst if wait_for_gaze else ""
 
         if STATE.stop_requested:
             raise InterruptedError("Stopped by user")
+
+        if wait_for_gaze:
+            with STATE.lock:
+                STATE.phase = "waiting_for_gaze"
+                STATE.phase_detail = "Scene staged in HitchVR — gaze at target object and confirm to run."
+                STATE.phase_started = time.time()
+                STATE.gaze_locked = None
+                STATE.gaze_event.clear()
+
+            while not STATE.stop_requested:
+                if STATE.gaze_event.wait(timeout=0.2):
+                    break
+
+            if STATE.stop_requested:
+                raise InterruptedError("Stopped by user")
+
+            with STATE.lock:
+                locked = dict(STATE.gaze_locked or {})
+            locked_label = str(locked.get("label") or "").strip()
+            locked_body = str(locked.get("body") or "").strip()
+            resolved = resolve_deictic_instruction(scene_inst, locked_label) if locked_label else scene_inst
+            if not has_deictic_this(scene_inst) and locked.get("resolved_instruction"):
+                resolved = str(locked["resolved_instruction"]).strip() or resolved
+            scene_inst = resolved
+            _patch_scene_spec_for_gaze(sim_dir, scene_inst, locked_body)
+            with STATE.lock:
+                STATE.instruction = scene_inst
+                STATE.phase = "vlm_thinking"
+                STATE.phase_detail = f"Gaze locked on {locked_label or locked_body} — starting HITCH-27B..."
+                STATE.phase_started = time.time()
 
         class InstrumentedBackend:
             def __init__(self, inner):
@@ -890,6 +995,7 @@ HTML_PAGE = """<!DOCTYPE html>
     color: #93c5fd;
   }
   .phase-pill.vlm_thinking { background: #4c1d95; color: #ddd6fe; animation: pulse 1.2s infinite; }
+  .phase-pill.waiting_for_gaze { background: #0e7490; color: #cffafe; animation: pulse 1.2s infinite; }
   .phase-pill.planner_executing { background: #065f46; color: #a7f3d0; animation: pulse 1.2s infinite; }
   .phase-pill.finished, .phase-pill.finished_ok { background: #166534; color: #bbf7d0; }
   .phase-pill.finished_fail, .phase-pill.error, .phase-pill.stopped { background: #991b1b; color: #fecaca; }
@@ -1037,6 +1143,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <input type="checkbox" id="pausedChk" checked> Pause sim during VLM think
   </label>
   <button id="runBtn" onclick="startEpisode()">&#9654; Run Live</button>
+  <button id="gazeDemoBtn" style="background:#0891b2;" onclick="stageSeed7Gaze()" title="Load tabletop_pick seed 7 into HitchVR and wait for gaze confirmation">&#128065; Seed 7 Gaze</button>
   <button class="stop" id="stopBtn" onclick="stopEpisode()">&#9632; Stop</button>
 </header>
 
@@ -1046,8 +1153,12 @@ HTML_PAGE = """<!DOCTYPE html>
       <div>
         <div style="font-size:11px;color:var(--muted);text-transform:uppercase;">Active Task &amp; Harness Phase</div>
         <div class="task-text" id="taskText">Select a seed above and click Run Live to watch HITCH-27B operate the Unitree G1 in real time.</div>
+        <div class="task-text" id="gazeLine" style="font-size:12px;color:#67e8f9;margin-top:4px;display:none;"></div>
       </div>
-      <div class="phase-pill" id="phasePill">IDLE</div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button id="confirmGazeBtn" style="background:#059669;display:none;" onclick="confirmGaze()">&#10003; Confirm Gaze</button>
+        <div class="phase-pill" id="phasePill">IDLE</div>
+      </div>
     </div>
 
     <div class="video-box">
@@ -1135,6 +1246,23 @@ async function stopEpisode() {
   await fetch("/api/stop", {method: "POST"});
 }
 
+async function stageSeed7Gaze() {
+  document.getElementById("sceneSelect").value = "tabletop_pick";
+  populatePresets("tabletop_pick", 7);
+  document.getElementById("seedInput").value = "7";
+  document.getElementById("handSelect").value = "dex3";
+  document.getElementById("customInst").value = "Take the this from the long counter with one hand; you do not need to put it anywhere";
+  await startEpisode();
+}
+
+async function confirmGaze() {
+  await fetch("/api/gaze/confirm", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({})
+  });
+}
+
 async function adjCam(dAz, dEl, dDist, reset=false) {
   await fetch("/api/camera", {
     method: "POST",
@@ -1196,6 +1324,21 @@ async function pollState() {
       populatePresets(curScene, s.seed || 0);
     }
     document.getElementById("taskText").textContent = s.instruction || "Standby — Choose a seed or enter a custom command and click Run Live.";
+    const gazeEl = document.getElementById("gazeLine");
+    const confirmBtn = document.getElementById("confirmGazeBtn");
+    if (s.gaze_live && s.gaze_live.label) {
+      const pct = Math.round((s.gaze_live.confidence || 0) * 100);
+      const dist = (s.gaze_live.distance_m || 0).toFixed(2);
+      const preview = s.gaze_live.resolved_instruction ? ` · "${s.gaze_live.resolved_instruction}"` : "";
+      gazeEl.textContent = `VR Gaze: ${s.gaze_live.label} (${pct}% @ ${dist}m)${preview}`;
+      gazeEl.style.display = "block";
+    } else if (s.phase === "waiting_for_gaze") {
+      gazeEl.textContent = "VR Gaze: Look at one of the objects in HitchVR...";
+      gazeEl.style.display = "block";
+    } else {
+      gazeEl.style.display = "none";
+    }
+    confirmBtn.style.display = s.phase === "waiting_for_gaze" ? "inline-block" : "none";
     const pill = document.getElementById("phasePill");
     pill.className = "phase-pill " + s.phase;
     pill.textContent = `${s.phase.replace('_', ' ').toUpperCase()} (${s.phase_elapsed_s}s)`;
@@ -1293,19 +1436,64 @@ class StudioHandler(BaseHTTPRequestHandler):
                 seed = int(body.get("seed", 0))
                 custom_inst = str(body.get("custom_instruction", ""))
                 paused_mode = bool(body.get("paused_mode", True))
+                wait_for_gaze = bool(body.get("wait_for_gaze", has_deictic_this(custom_inst)))
                 t = threading.Thread(
                     target=run_live_episode,
-                    args=(scene_name, hand_mode, seed, custom_inst, paused_mode, "hitch"),
+                    args=(scene_name, hand_mode, seed, custom_inst, paused_mode, "hitch", wait_for_gaze),
                     daemon=True,
                 )
                 STATE.runner_thread = t
                 t.start()
+            self._send_json({"ok": True, "wait_for_gaze": wait_for_gaze})
+            return
+
+        if parsed.path == "/api/gaze":
+            with STATE.lock:
+                STATE.gaze_live = {
+                    "body": str(body.get("body") or ""),
+                    "label": str(body.get("label") or ""),
+                    "confidence": round(float(body.get("confidence") or 0.0), 4),
+                    "null_confidence": round(float(body.get("null_confidence") or 1.0), 4),
+                    "distance_m": round(float(body.get("distance_m") or 0.0), 3),
+                    "sigma_deg": round(float(body.get("sigma_deg") or 0.0), 2),
+                    "resolved_instruction": str(body.get("resolved_instruction") or ""),
+                    "distribution": body.get("distribution") if isinstance(body.get("distribution"), dict) else {},
+                    "updated_at": time.time(),
+                }
             self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/gaze/confirm":
+            with STATE.lock:
+                if STATE.phase != "waiting_for_gaze":
+                    self._send_json({"ok": False, "error": f"Not waiting for gaze (phase={STATE.phase})"}, 409)
+                    return
+                live = STATE.gaze_live or {}
+                target_body = str(body.get("body") or live.get("body") or "").strip()
+                target_label = str(body.get("label") or live.get("label") or "").strip()
+                conf = float(body.get("confidence") if "confidence" in body else live.get("confidence", 0.0))
+                if not target_label and not target_body:
+                    self._send_json({"ok": False, "error": "No gaze target currently detected"}, 400)
+                    return
+                template = STATE.instruction_template or STATE.instruction
+                resolved = str(body.get("resolved_instruction") or "").strip()
+                if not resolved or has_deictic_this(resolved):
+                    resolved = resolve_deictic_instruction(template, target_label)
+                STATE.gaze_locked = {
+                    "body": target_body,
+                    "label": target_label,
+                    "confidence": round(conf, 4),
+                    "resolved_instruction": resolved,
+                }
+                locked_copy = dict(STATE.gaze_locked)
+                STATE.gaze_event.set()
+            self._send_json({"ok": True, "locked": locked_copy})
             return
 
         if parsed.path == "/api/stop":
             with STATE.lock:
                 STATE.stop_requested = True
+                STATE.gaze_event.set()
                 ses_url = STATE.session_url
             if ses_url:
                 threading.Thread(target=lambda: client.call(ses_url, "close"), daemon=True).start()
@@ -1330,12 +1518,16 @@ class StudioHandler(BaseHTTPRequestHandler):
 
 def _vr_state_snapshot() -> dict:
     with STATE.lock:
+        locked = STATE.gaze_locked or {}
         return {
             "sim_dir": STATE.sim_dir,
             "scene": STATE.scene_name,
             "seed": STATE.seed,
             "hand": STATE.hand_mode,
             "instruction": STATE.instruction,
+            "instruction_template": STATE.instruction_template,
+            "gaze_target_body": locked.get("body", ""),
+            "gaze_target_label": locked.get("label", ""),
             "eye_yaw": STATE.eye_yaw,
             "eye_pitch": STATE.eye_pitch,
             "phase": STATE.phase,
