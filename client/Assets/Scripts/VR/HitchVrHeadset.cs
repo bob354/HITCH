@@ -25,8 +25,6 @@ namespace Hitch.VR
         private readonly Canvas hud;
         private readonly Material overlay;
         private readonly Text label;
-        private readonly bool previousMSAA;
-        private readonly bool previousForceTexture;
 
         private Vector3 origin;
         private Vector3 reference;
@@ -52,10 +50,6 @@ namespace Hitch.VR
             this.camera = camera;
             this.manager = manager;
             this.ownsLoader = ownsLoader;
-            previousMSAA = camera.allowMSAA;
-            previousForceTexture = camera.forceIntoRenderTexture;
-            camera.allowMSAA = false;
-            camera.forceIntoRenderTexture = true;
             Place(camera.transform.position, camera.transform.rotation);
 
             var hudShader = Resources.Load<Shader>("HitchHud");
@@ -157,11 +151,6 @@ namespace Hitch.VR
         public void Dispose()
         {
             Application.onBeforeRender -= RefreshPose;
-            if (camera != null)
-            {
-                camera.allowMSAA = previousMSAA;
-                camera.forceIntoRenderTexture = previousForceTexture;
-            }
             if (hud != null) UnityEngine.Object.Destroy(hud.gameObject);
             if (overlay != null) UnityEngine.Object.Destroy(overlay);
             if (ownsLoader && manager != null && manager.activeLoader != null)
