@@ -216,14 +216,15 @@ namespace Hitch.VR
             Vector2 center = margin + Vector2.Scale(travel, desktopPosition);
 
             Vector2 mouse = Input.mousePosition;
-            bool over = panel.enabled && rect.rect.Contains(mouse - center);
+            bool cursorLocked = Cursor.lockState == CursorLockMode.Locked;
+            bool over = !cursorLocked && panel.enabled && rect.rect.Contains(mouse - center);
             if (over && Input.GetMouseButtonDown(0))
             {
                 dragging = true;
                 dragOffset = mouse - center;
             }
-            UsesMouse = over || dragging;
-            if (!panel.enabled || !Input.GetMouseButton(0)) dragging = false;
+            UsesMouse = !cursorLocked && (over || dragging);
+            if (cursorLocked || !panel.enabled || !Input.GetMouseButton(0)) dragging = false;
             if (dragging)
             {
                 Vector2 p = mouse - dragOffset - margin;

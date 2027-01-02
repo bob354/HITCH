@@ -246,6 +246,7 @@ public static class HitchAssetBuilder
         viewer.AddComponent<HitchSceneBuilder>();
         viewer.AddComponent<HitchEgoWindow>();
         viewer.AddComponent<HitchGazeController>();
+        viewer.AddComponent<HitchDesktopPanel>();
         viewer.AddComponent<HitchVrApp>();
 
         RenderSettings.ambientMode = AmbientMode.Flat;

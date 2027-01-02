@@ -9,11 +9,17 @@ using UnityEngine.Networking;
 
 namespace Hitch.VR
 {
+    public enum DesktopGazeMode
+    {
+        CursorCone = 0,
+        CameraCenter = 1,
+    }
+
     /// <summary>
-    /// Simulated Meta Quest 2 head-gaze cone for HRI intent resolution in HitchVR.
+    /// Simulated head/cursor gaze cone for HRI intent resolution in HitchVR (VR + Desktop).
     ///
     /// Casts a deterministic quasi-Monte Carlo 2D Gaussian ray bundle (golden-angle Vogel spiral with
-    /// truncated inverse-CDF polar spacing) whose angular spread widens with head angular velocity.
+    /// truncated inverse-CDF polar spacing) whose angular spread widens with gaze angular velocity.
     /// Close objects subtend a large solid angle (high certainty); distant objects share the cone with
     /// neighbors and empty space (null hypothesis g_0), yielding naturally lower certainty with distance.
     /// </summary>
@@ -45,6 +51,7 @@ namespace Hitch.VR
         [SerializeField, Range(0.0f, 3.0f)] private float angularJitterDeg = 0.0f;
 
         [Header("Interaction & Visuals")]
+        [SerializeField] private DesktopGazeMode desktopAimMode = DesktopGazeMode.CursorCone;
         [SerializeField] private bool showConeVisual = true;
         [SerializeField] private bool showDebugRays = false;
         [SerializeField] private bool dwellEnabled = false;
@@ -67,9 +74,11 @@ namespace Hitch.VR
         private readonly Dictionary<string, float> instantDistWeighted = new Dictionary<string, float>();
         private readonly List<string> scoreKeysScratch = new List<string>();
 
-        // Head velocity & optional OU drift
-        private Quaternion prevHeadRot = Quaternion.identity;
-        private bool hasPrevHeadRot;
+        // Gaze angular velocity & optional OU drift
+        private Quaternion prevGazeRot = Quaternion.identity;
+        private bool hasPrevGazeRot;
+        private Quaternion lastAimRot = Quaternion.identity;
+        private bool hasLastAimRot;
         private float smoothedHeadVelDegPerSec;
         private Vector2 ouJitterDeg;
 
@@ -105,12 +114,68 @@ namespace Hitch.VR
         public float TargetDistanceM { get; private set; }
         public float CurrentSigmaDeg { get; private set; } = 2.5f;
         public float DwellProgress => dwellEnabled && dwellDurationSec > 0.05f ? Mathf.Clamp01(dwellElapsed / dwellDurationSec) : 0f;
-        public bool DwellEnabled => dwellEnabled;
-        public bool ShowDebugRays => showDebugRays;
+        public bool DwellEnabled
+        {
+            get => dwellEnabled;
+            set
+            {
+                if (dwellEnabled == value) return;
+                dwellEnabled = value;
+                dwellElapsed = 0f;
+                dwellBody = "";
+            }
+        }
+        public bool ShowDebugRays
+        {
+            get => showDebugRays;
+            set
+            {
+                showDebugRays = value;
+                if (debugRaysRenderer != null) debugRaysRenderer.enabled = showDebugRays;
+            }
+        }
+        public bool ShowConeVisual
+        {
+            get => showConeVisual;
+            set => showConeVisual = value;
+        }
+        public DesktopGazeMode DesktopAimMode
+        {
+            get => desktopAimMode;
+            set => desktopAimMode = value;
+        }
+        public float BaseSigmaDeg
+        {
+            get => baseSigmaDeg;
+            set => baseSigmaDeg = Mathf.Clamp(value, 0.8f, 10f);
+        }
+        public float MaxSigmaDeg
+        {
+            get => maxSigmaDeg;
+            set => maxSigmaDeg = Mathf.Clamp(value, baseSigmaDeg, 20f);
+        }
+        public float DwellDurationSec
+        {
+            get => dwellDurationSec;
+            set => dwellDurationSec = Mathf.Clamp(value, 0.4f, 4f);
+        }
+        public float AngularJitterDeg
+        {
+            get => angularJitterDeg;
+            set => angularJitterDeg = Mathf.Clamp(value, 0f, 3f);
+        }
+        public string StudioUrl
+        {
+            get => studioUrl;
+            set => studioUrl = string.IsNullOrWhiteSpace(value) ? "http://127.0.0.1:18790" : value.Trim();
+        }
+        public string DefaultTemplateInstruction => defaultTemplateInstruction;
+        public float MinConfirmConfidence => minConfirmConfidence;
         public bool HasValidTarget => TopTarget != null && TopConfidence >= minConfirmConfidence;
         public string ActiveTemplate { get; private set; } = "";
         public string LiveResolvedInstruction { get; private set; } = "";
         public bool RequestInFlight => requestInFlight;
+        public IReadOnlyDictionary<string, float> SmoothedScores => smoothedScores;
 
         public void Init(Camera eyeCamera)
         {
@@ -118,18 +183,16 @@ namespace Hitch.VR
             BuildVisuals(eyeCamera);
         }
 
-        public void ToggleDwell()
-        {
-            dwellEnabled = !dwellEnabled;
-            dwellElapsed = 0f;
-            dwellBody = "";
-        }
+        public void ToggleDwell() => DwellEnabled = !dwellEnabled;
 
-        public void ToggleDebugRays()
+        public void ToggleDebugRays() => ShowDebugRays = !showDebugRays;
+
+        public void ToggleDesktopAimMode()
         {
-            showDebugRays = !showDebugRays;
-            if (debugRaysRenderer != null)
-                debugRaysRenderer.enabled = showDebugRays;
+            desktopAimMode = desktopAimMode == DesktopGazeMode.CursorCone
+                ? DesktopGazeMode.CameraCenter
+                : DesktopGazeMode.CursorCone;
+            hasPrevGazeRot = false;
         }
 
         public bool ConsumeHttpNotice(out string message)
@@ -178,7 +241,9 @@ namespace Hitch.VR
             HitchSceneBuilder sceneBuilder,
             string phase,
             string lockedBody,
-            bool confirmOrStagePressed)
+            bool confirmOrStagePressed,
+            bool vrMode = false,
+            bool pointerOverUi = false)
         {
             if (eye == null || sceneBuilder == null) return;
             EnsureSpiralPattern();
@@ -192,169 +257,208 @@ namespace Hitch.VR
 
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.1f);
             Vector3 origin = eye.transform.position;
-            Quaternion headRot = eye.transform.rotation;
 
-            // 1) Velocity-adaptive sigma(omega): scanning widens cone, fixating tightens cone.
-            if (hasPrevHeadRot)
+            bool useCursorAim = !vrMode && desktopAimMode == DesktopGazeMode.CursorCone && Cursor.lockState != CursorLockMode.Locked;
+            bool freezeAim = useCursorAim && pointerOverUi;
+
+            Quaternion aimRot = eye.transform.rotation;
+            if (useCursorAim)
             {
-                float angVel = Quaternion.Angle(prevHeadRot, headRot) / dt;
+                if (freezeAim && hasLastAimRot)
+                {
+                    aimRot = lastAimRot;
+                }
+                else
+                {
+                    Vector3 mouse = Input.mousePosition;
+                    bool inViewport = mouse.x >= 0f && mouse.x <= Screen.width && mouse.y >= 0f && mouse.y <= Screen.height;
+                    if (inViewport)
+                    {
+                        Ray cursorRay = eye.ScreenPointToRay(mouse);
+                        if (cursorRay.direction.sqrMagnitude > 1e-6f)
+                            aimRot = Quaternion.LookRotation(cursorRay.direction.normalized, eye.transform.up);
+                    }
+                    else if (hasLastAimRot)
+                    {
+                        aimRot = lastAimRot;
+                    }
+                    lastAimRot = aimRot;
+                    hasLastAimRot = true;
+                }
+            }
+            else
+            {
+                lastAimRot = aimRot;
+                hasLastAimRot = true;
+            }
+
+            // 1) Velocity-adaptive sigma(omega): fast cursor/head movement widens cone, fixating tightens cone.
+            if (hasPrevGazeRot)
+            {
+                float angVel = freezeAim ? 0f : Quaternion.Angle(prevGazeRot, aimRot) / dt;
                 float velAlpha = 1f - Mathf.Exp(-dt / 0.12f);
                 smoothedHeadVelDegPerSec = Mathf.Lerp(smoothedHeadVelDegPerSec, angVel, velAlpha);
             }
-            prevHeadRot = headRot;
-            hasPrevHeadRot = true;
+            prevGazeRot = aimRot;
+            hasPrevGazeRot = true;
 
             float speedFactor = Mathf.Clamp01(smoothedHeadVelDegPerSec / Mathf.Max(10f, fastHeadDegPerSec));
             CurrentSigmaDeg = Mathf.Lerp(baseSigmaDeg, Mathf.Max(baseSigmaDeg, maxSigmaDeg), speedFactor);
 
             // Optional temporally correlated Ornstein-Uhlenbeck drift (zero by default)
-            Quaternion gazeRot = headRot;
-            if (angularJitterDeg > 0.001f)
+            Quaternion gazeRot = aimRot;
+            if (angularJitterDeg > 0.001f && !freezeAim)
             {
                 float decay = Mathf.Exp(-dt / 0.35f);
                 float noiseScale = angularJitterDeg * Mathf.Sqrt(Mathf.Max(0f, 1f - decay * decay));
                 ouJitterDeg.x = ouJitterDeg.x * decay + SampleStandardNormal() * noiseScale;
                 ouJitterDeg.y = ouJitterDeg.y * decay + SampleStandardNormal() * noiseScale;
                 ouJitterDeg = Vector2.ClampMagnitude(ouJitterDeg, angularJitterDeg * 2.5f);
-                gazeRot = headRot * Quaternion.Euler(ouJitterDeg.y, ouJitterDeg.x, 0f);
+                gazeRot = aimRot * Quaternion.Euler(ouJitterDeg.y, ouJitterDeg.x, 0f);
             }
 
             // 2) Cast deterministic truncated-Gaussian cone of rays against static geometry + interactables.
-            instantScores.Clear();
-            instantDistWeighted.Clear();
-
+            // While pointer hovers over desktop UI in CursorCone mode, freeze scores so clicking "Confirm Gaze" keeps the target.
             var interactables = sceneBuilder.Interactables;
             bool hasScene = sceneBuilder.HasScene;
-            int rayMask = (1 << 0) | (1 << HitchSceneBuilder.InteractableLayer);
-            float sigmaRad = CurrentSigmaDeg * Mathf.Deg2Rad;
-            float rayWeight = 1f / builtRayCount;
-            float instantNull = 0f;
-            float centerHitDist = maxGazeDistance;
+            float centerHitDist = smoothedDisplayDist;
             bool centerHitFound = false;
 
-            if (hasScene)
+            if (!freezeAim)
             {
-                for (int i = 0; i < builtRayCount; i++)
+                instantScores.Clear();
+                instantDistWeighted.Clear();
+
+                int rayMask = (1 << 0) | (1 << HitchSceneBuilder.InteractableLayer);
+                float sigmaRad = CurrentSigmaDeg * Mathf.Deg2Rad;
+                float rayWeight = 1f / builtRayCount;
+                float instantNull = 0f;
+                centerHitDist = maxGazeDistance;
+
+                if (hasScene)
                 {
-                    float theta = sigmaRad * raySigmaFactors[i];
-                    float sinT = Mathf.Sin(theta);
-                    float cosT = Mathf.Cos(theta);
-                    Vector3 localDir = new Vector3(sinT * rayCosPhi[i], sinT * raySinPhi[i], cosT);
-                    Vector3 worldDir = gazeRot * localDir;
-
-                    if (Physics.Raycast(origin, worldDir, out RaycastHit hit, maxGazeDistance, rayMask, QueryTriggerInteraction.Ignore))
+                    for (int i = 0; i < builtRayCount; i++)
                     {
-                        rayEndPoints[i] = hit.point;
-                        if (i == 0)
-                        {
-                            centerHitDist = hit.distance;
-                            centerHitFound = true;
-                        }
+                        float theta = sigmaRad * raySigmaFactors[i];
+                        float sinT = Mathf.Sin(theta);
+                        float cosT = Mathf.Cos(theta);
+                        Vector3 localDir = new Vector3(sinT * rayCosPhi[i], sinT * raySinPhi[i], cosT);
+                        Vector3 worldDir = gazeRot * localDir;
 
-                        var target = hit.collider.GetComponentInParent<HitchInteractable>();
-                        if (target != null && !string.IsNullOrEmpty(target.BodyName))
+                        if (Physics.Raycast(origin, worldDir, out RaycastHit hit, maxGazeDistance, rayMask, QueryTriggerInteraction.Ignore))
                         {
-                            instantScores.TryGetValue(target.BodyName, out float curW);
-                            instantScores[target.BodyName] = curW + rayWeight;
-                            instantDistWeighted.TryGetValue(target.BodyName, out float curD);
-                            instantDistWeighted[target.BodyName] = curD + rayWeight * hit.distance;
-                            rayHitBodies[i] = target.BodyName;
-                            rayHitClass[i] = 1;
+                            rayEndPoints[i] = hit.point;
+                            if (i == 0)
+                            {
+                                centerHitDist = hit.distance;
+                                centerHitFound = true;
+                            }
+
+                            var target = hit.collider.GetComponentInParent<HitchInteractable>();
+                            if (target != null && !string.IsNullOrEmpty(target.BodyName))
+                            {
+                                instantScores.TryGetValue(target.BodyName, out float curW);
+                                instantScores[target.BodyName] = curW + rayWeight;
+                                instantDistWeighted.TryGetValue(target.BodyName, out float curD);
+                                instantDistWeighted[target.BodyName] = curD + rayWeight * hit.distance;
+                                rayHitBodies[i] = target.BodyName;
+                                rayHitClass[i] = 1;
+                            }
+                            else
+                            {
+                                instantNull += rayWeight;
+                                rayHitBodies[i] = null;
+                                rayHitClass[i] = 0;
+                            }
                         }
                         else
                         {
+                            rayEndPoints[i] = origin + worldDir * maxGazeDistance;
                             instantNull += rayWeight;
                             rayHitBodies[i] = null;
                             rayHitClass[i] = 0;
                         }
                     }
-                    else
+                }
+                else
+                {
+                    instantNull = 1f;
+                }
+
+                // 3) Short-memory exponential smoothing over per-object weights + null hypothesis g_0.
+                float emaAlpha = 1f - Mathf.Exp(-dt / Mathf.Max(0.05f, temporalTauSec));
+                for (int i = 0; i < interactables.Count; i++)
+                {
+                    string key = interactables[i].BodyName;
+                    if (!smoothedScores.ContainsKey(key))
+                        smoothedScores[key] = 0f;
+                }
+
+                scoreKeysScratch.Clear();
+                foreach (var k in smoothedScores.Keys)
+                    scoreKeysScratch.Add(k);
+
+                float sumSmoothed = 0f;
+                for (int i = 0; i < scoreKeysScratch.Count; i++)
+                {
+                    string key = scoreKeysScratch[i];
+                    instantScores.TryGetValue(key, out float inst);
+                    float next = Mathf.Lerp(smoothedScores[key], inst, emaAlpha);
+                    smoothedScores[key] = next;
+                    sumSmoothed += next;
+                }
+                NullConfidence = Mathf.Lerp(NullConfidence, instantNull, emaAlpha);
+                float totalMass = sumSmoothed + NullConfidence;
+                if (totalMass > 1e-5f)
+                {
+                    for (int i = 0; i < scoreKeysScratch.Count; i++)
+                        smoothedScores[scoreKeysScratch[i]] /= totalMass;
+                    NullConfidence /= totalMass;
+                }
+                else
+                {
+                    NullConfidence = 1f;
+                }
+
+                // 4) Resolve top gazed interactable + distance.
+                HitchInteractable best = null;
+                float bestScore = 0f;
+                for (int i = 0; i < interactables.Count; i++)
+                {
+                    var item = interactables[i];
+                    if (item == null) continue;
+                    if (smoothedScores.TryGetValue(item.BodyName, out float s) && s > bestScore)
                     {
-                        rayEndPoints[i] = origin + worldDir * maxGazeDistance;
-                        instantNull += rayWeight;
-                        rayHitBodies[i] = null;
-                        rayHitClass[i] = 0;
+                        bestScore = s;
+                        best = item;
                     }
                 }
-            }
-            else
-            {
-                instantNull = 1f;
-            }
 
-            // 3) Short-memory exponential smoothing over per-object weights + null hypothesis g_0.
-            float emaAlpha = 1f - Mathf.Exp(-dt / Mathf.Max(0.05f, temporalTauSec));
-            for (int i = 0; i < interactables.Count; i++)
-            {
-                string key = interactables[i].BodyName;
-                if (!smoothedScores.ContainsKey(key))
-                    smoothedScores[key] = 0f;
-            }
-
-            scoreKeysScratch.Clear();
-            foreach (var k in smoothedScores.Keys)
-                scoreKeysScratch.Add(k);
-
-            float sumSmoothed = 0f;
-            for (int i = 0; i < scoreKeysScratch.Count; i++)
-            {
-                string key = scoreKeysScratch[i];
-                instantScores.TryGetValue(key, out float inst);
-                float next = Mathf.Lerp(smoothedScores[key], inst, emaAlpha);
-                smoothedScores[key] = next;
-                sumSmoothed += next;
-            }
-            NullConfidence = Mathf.Lerp(NullConfidence, instantNull, emaAlpha);
-            float totalMass = sumSmoothed + NullConfidence;
-            if (totalMass > 1e-5f)
-            {
-                for (int i = 0; i < scoreKeysScratch.Count; i++)
-                    smoothedScores[scoreKeysScratch[i]] /= totalMass;
-                NullConfidence /= totalMass;
-            }
-            else
-            {
-                NullConfidence = 1f;
-            }
-
-            // 4) Resolve top gazed interactable + distance + live deictic instruction preview.
-            HitchInteractable best = null;
-            float bestScore = 0f;
-            for (int i = 0; i < interactables.Count; i++)
-            {
-                var item = interactables[i];
-                if (item == null) continue;
-                if (smoothedScores.TryGetValue(item.BodyName, out float s) && s > bestScore)
+                TopTarget = best;
+                TopConfidence = bestScore;
+                if (best != null && instantScores.TryGetValue(best.BodyName, out float bw) && bw > 1e-5f &&
+                    instantDistWeighted.TryGetValue(best.BodyName, out float bd))
                 {
-                    bestScore = s;
-                    best = item;
+                    TargetDistanceM = bd / bw;
                 }
-            }
-
-            TopTarget = best;
-            TopConfidence = bestScore;
-            if (best != null && instantScores.TryGetValue(best.BodyName, out float bw) && bw > 1e-5f &&
-                instantDistWeighted.TryGetValue(best.BodyName, out float bd))
-            {
-                TargetDistanceM = bd / bw;
-            }
-            else if (best != null)
-            {
-                TargetDistanceM = Vector3.Distance(origin, best.transform.position);
-            }
-            else
-            {
-                TargetDistanceM = centerHitFound ? centerHitDist : 0f;
-            }
-
-            // Upgrade debug ray class for rays hitting the winning target
-            if (hasScene && showDebugRays && TopTarget != null)
-            {
-                string winBody = TopTarget.BodyName;
-                for (int i = 0; i < builtRayCount; i++)
+                else if (best != null)
                 {
-                    if (rayHitClass[i] == 1 && rayHitBodies[i] == winBody)
-                        rayHitClass[i] = 2;
+                    TargetDistanceM = Vector3.Distance(origin, best.transform.position);
+                }
+                else
+                {
+                    TargetDistanceM = centerHitFound ? centerHitDist : 0f;
+                }
+
+                // Upgrade debug ray class for rays hitting the winning target
+                if (hasScene && showDebugRays && TopTarget != null)
+                {
+                    string winBody = TopTarget.BodyName;
+                    for (int i = 0; i < builtRayCount; i++)
+                    {
+                        if (rayHitClass[i] == 1 && rayHitBodies[i] == winBody)
+                            rayHitClass[i] = 2;
+                    }
                 }
             }
 
@@ -369,7 +473,7 @@ namespace Hitch.VR
                             phase == "finished_ok" || phase == "finished_fail" ||
                             phase == "stopped" || phase == "error";
 
-            if (waitingForGaze && dwellEnabled && !requestInFlight)
+            if (waitingForGaze && dwellEnabled && !requestInFlight && !freezeAim)
             {
                 if (HasValidTarget)
                 {
@@ -394,7 +498,7 @@ namespace Hitch.VR
                     dwellElapsed = 0f;
                 }
             }
-            else
+            else if (!freezeAim)
             {
                 dwellBody = "";
                 dwellElapsed = 0f;
@@ -410,7 +514,7 @@ namespace Hitch.VR
                     }
                     else
                     {
-                        SetNotice("Look at a ball until certainty rises above 8%, then confirm.");
+                        SetNotice("Look at an object until certainty rises above 8%, then confirm.");
                     }
                 }
                 else if (canStage)
@@ -420,11 +524,14 @@ namespace Hitch.VR
             }
 
             // 6) Update 3D visuals (cone, reticle, object highlights, optional debug rays).
-            float rawDisplayDist = HasValidTarget
-                ? TargetDistanceM
-                : (centerHitFound ? centerHitDist : Mathf.Min(3.2f, maxGazeDistance));
-            rawDisplayDist = Mathf.Clamp(rawDisplayDist, 0.35f, maxGazeDistance);
-            smoothedDisplayDist = Mathf.Lerp(smoothedDisplayDist, rawDisplayDist, 1f - Mathf.Exp(-dt / 0.08f));
+            if (!freezeAim)
+            {
+                float rawDisplayDist = HasValidTarget
+                    ? TargetDistanceM
+                    : (centerHitFound ? centerHitDist : Mathf.Min(3.2f, maxGazeDistance));
+                rawDisplayDist = Mathf.Clamp(rawDisplayDist, 0.35f, maxGazeDistance);
+                smoothedDisplayDist = Mathf.Lerp(smoothedDisplayDist, rawDisplayDist, 1f - Mathf.Exp(-dt / 0.08f));
+            }
 
             UpdateVisuals(eye, gazeRot, hasScene, waitingForGaze, lockedBody, interactables);
 
@@ -436,21 +543,42 @@ namespace Hitch.VR
             }
         }
 
-        public void StageSeed7Demo()
+        public void StartEpisode(string sceneName, string handMode, int seed, string customInstruction, bool pausedMode, bool waitForGaze)
         {
             if (requestInFlight) return;
+            string cleanScene = string.IsNullOrWhiteSpace(sceneName) ? defaultDemoScene : sceneName.Trim();
+            string cleanHand = string.IsNullOrWhiteSpace(handMode) ? defaultDemoHand : handMode.Trim();
+            string cleanInst = customInstruction ?? "";
+            bool stageForGaze = waitForGaze || HasDeicticThis(cleanInst);
+
             var payload = new JObject
             {
-                ["scene"] = defaultDemoScene,
-                ["hand"] = defaultDemoHand,
-                ["seed"] = defaultDemoSeed,
-                ["custom_instruction"] = defaultTemplateInstruction,
-                ["paused_mode"] = true,
-                ["wait_for_gaze"] = true,
+                ["scene"] = cleanScene,
+                ["hand"] = cleanHand,
+                ["seed"] = Mathf.Max(0, seed),
+                ["custom_instruction"] = cleanInst,
+                ["paused_mode"] = pausedMode,
+                ["wait_for_gaze"] = stageForGaze,
             };
-            SetNotice($"Staging {defaultDemoScene} seed {defaultDemoSeed} for gaze selection...");
-            StartCoroutine(PostStudioCommand("/api/start", payload, "Staged seed 7 — look at a ball and press Confirm."));
+            string pending = stageForGaze
+                ? $"Staging {cleanScene} (seed {seed}) for gaze selection..."
+                : $"Launching {cleanScene} (seed {seed})...";
+            string ok = stageForGaze
+                ? $"Staged {cleanScene} seed {seed} — aim at an object and confirm."
+                : $"Started {cleanScene} seed {seed}.";
+            SetNotice(pending);
+            StartCoroutine(PostStudioCommand("/api/start", payload, ok));
         }
+
+        public void StopEpisode()
+        {
+            if (requestInFlight) return;
+            SetNotice("Stopping active episode...");
+            StartCoroutine(PostStudioCommand("/api/stop", new JObject(), "Episode stop requested."));
+        }
+
+        public void StageSeed7Demo() =>
+            StartEpisode(defaultDemoScene, defaultDemoHand, defaultDemoSeed, defaultTemplateInstruction, true, true);
 
         public void ConfirmCurrentGaze()
         {

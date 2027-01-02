@@ -21,16 +21,18 @@ namespace Hitch.VR
         private HitchSceneBuilder sceneBuilder;
         private HitchEgoWindow egoWindow;
         private HitchGazeController gaze;
+        private HitchDesktopPanel desktopPanel;
         private HitchVrHeadset xr;
 
         private LineRenderer pointerBeam;
         private Material beamMaterial;
         private bool hudVisible = true;
+        private bool desktopFpsLocked;
         private float noticeUntil;
         private string notice = "";
 
         private string phase = "disconnected";
-        private string phaseDetail = "Waiting for VR bridge on 127.0.0.1:18801 (run Start-Hitch.ps1)";
+        private string phaseDetail = "Waiting for VR bridge on 127.0.0.1:18801 (run Start-Hitch.ps1 -Studio)";
         private float simTime;
         private int turn;
         private string activeSkills = "";
@@ -45,9 +47,12 @@ namespace Hitch.VR
             egoWindow = GetComponent<HitchEgoWindow>();
             gaze = GetComponent<HitchGazeController>();
             if (gaze == null) gaze = gameObject.AddComponent<HitchGazeController>();
+            desktopPanel = GetComponent<HitchDesktopPanel>();
+            if (desktopPanel == null) desktopPanel = gameObject.AddComponent<HitchDesktopPanel>();
 
             egoWindow.Init(eye);
             gaze.Init(eye);
+            desktopPanel.Init(stream, sceneBuilder, egoWindow, gaze, ResetViewpoint, ToggleVR, ToggleDesktopFpsLock);
             CreatePointerBeam();
             stream.StartStream();
 
@@ -70,24 +75,39 @@ namespace Hitch.VR
 
         private void ToggleVR()
         {
+            SetDesktopFpsLock(false);
             if (xr != null)
             {
                 xr.Dispose();
                 xr = null;
+                desktopPanel?.SetDesktopActive(true);
                 return;
             }
             xr = HitchVrHeadset.Start(eye);
             if (xr == null)
             {
-                Notify("OpenXR unavailable — connect headset / Link and press F8.");
+                Notify("OpenXR unavailable — staying in Desktop mode.");
+                desktopPanel?.SetDesktopActive(true);
             }
             else
             {
+                desktopPanel?.SetDesktopActive(false);
                 xr.SetHudVisible(hudVisible);
                 if (sceneBuilder.HasScene)
                     xr.Place(sceneBuilder.DefaultStartPosition, sceneBuilder.DefaultStartRotation);
                 egoWindow.ScheduleRecall();
             }
+        }
+
+        private void ToggleDesktopFpsLock() => SetDesktopFpsLock(!desktopFpsLocked);
+
+        private void SetDesktopFpsLock(bool locked)
+        {
+            desktopFpsLocked = locked && xr == null;
+            Cursor.lockState = desktopFpsLocked ? CursorLockMode.Locked : CursorLockMode.None;
+            Cursor.visible = !desktopFpsLocked;
+            if (desktopFpsLocked && gaze != null)
+                gaze.DesktopAimMode = DesktopGazeMode.CameraCenter;
         }
 
         private void Notify(string message)
@@ -107,15 +127,33 @@ namespace Hitch.VR
             ConsumeNetwork();
 
             if (Input.GetKeyDown(KeyCode.F8)) ToggleVR();
-            if (Input.GetKeyDown(KeyCode.H))
-            {
-                hudVisible = !hudVisible;
-                xr?.SetHudVisible(hudVisible);
-            }
-            if (Input.GetKeyDown(KeyCode.R)) ResetViewpoint();
-            if (Input.GetKeyDown(KeyCode.V)) egoWindow.ToggleVisible();
+            if (desktopFpsLocked && Input.GetKeyDown(KeyCode.Escape)) SetDesktopFpsLock(false);
 
             bool vr = xr != null;
+            bool typing = !vr && desktopPanel != null && desktopPanel.IsTypingText;
+            bool pointerOverUi = !vr && !desktopFpsLocked && (egoWindow.UsesMouse || (desktopPanel != null && desktopPanel.UsesPointer));
+
+            if (!typing)
+            {
+                if (Input.GetKeyDown(KeyCode.H))
+                {
+                    hudVisible = !hudVisible;
+                    xr?.SetHudVisible(hudVisible);
+                    desktopPanel?.SetVisible(hudVisible);
+                }
+                if (Input.GetKeyDown(KeyCode.R)) ResetViewpoint();
+                if (Input.GetKeyDown(KeyCode.V)) egoWindow.ToggleVisible();
+                if (!vr && Input.GetKeyDown(KeyCode.Tab)) desktopPanel?.ToggleCollapsed();
+                if (!vr && Input.GetKeyDown(KeyCode.F)) ToggleDesktopFpsLock();
+                if (!vr && Input.GetKeyDown(KeyCode.M))
+                {
+                    gaze.ToggleDesktopAimMode();
+                    Notify(gaze.DesktopAimMode == DesktopGazeMode.CursorCone
+                        ? "Desktop Gaze: Mouse Cursor Cone"
+                        : "Desktop Gaze: FPS Camera Center");
+                }
+            }
+
             bool tracked = !vr || xr.TryUpdatePose();
             var left = vr ? HitchVrHeadset.Left : null;
             var right = vr ? HitchVrHeadset.Right : null;
@@ -128,8 +166,17 @@ namespace Hitch.VR
                                    phase == "stopped" || phase == "error";
             bool leftTrigger = vr && left?.triggerPressed.wasPressedThisFrame == true;
             bool rightConfirm = vr && (right?.triggerPressed.wasPressedThisFrame == true || right?.primaryButton.wasPressedThisFrame == true);
-            bool desktopConfirm = !vr && (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return));
-            bool confirmOrStagePressed = desktopConfirm || rightConfirm || (leftTrigger && gazeActionPhase);
+            bool desktopKeyConfirm = !vr && !typing && (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.Return));
+            bool desktopClickConfirm = !vr && !typing && !pointerOverUi && !Input.GetMouseButton(1) &&
+                                       phase == "waiting_for_gaze" && Input.GetMouseButtonDown(0);
+
+            bool vrConfirmOrStage = rightConfirm || (leftTrigger && gazeActionPhase);
+            bool gazeConfirmPressed = vr ? vrConfirmOrStage : (desktopClickConfirm || (desktopKeyConfirm && phase == "waiting_for_gaze"));
+
+            if (!vr && desktopKeyConfirm && phase != "waiting_for_gaze" && gazeActionPhase && desktopPanel != null)
+            {
+                desktopPanel.LaunchConfiguredEpisode();
+            }
 
             if (leftTrigger && !gazeActionPhase)
             {
@@ -137,12 +184,12 @@ namespace Hitch.VR
                 xr.SetHudVisible(hudVisible);
             }
 
-            if (Input.GetKeyDown(KeyCode.T) || (vr && right?.secondaryButton.wasPressedThisFrame == true))
+            if ((!typing && Input.GetKeyDown(KeyCode.T)) || (vr && right?.secondaryButton.wasPressedThisFrame == true))
             {
                 gaze.ToggleDwell();
-                Notify(gaze.DwellEnabled ? "Gaze Dwell ON (hold 1.5s to confirm)" : "Gaze Dwell OFF (button confirm)");
+                Notify(gaze.DwellEnabled ? $"Gaze Dwell ON (hold {gaze.DwellDurationSec:0.1}s to confirm)" : "Gaze Dwell OFF (click/button confirm)");
             }
-            if (Input.GetKeyDown(KeyCode.G) || (vr && right?.thumbstickClicked.wasPressedThisFrame == true))
+            if ((!typing && Input.GetKeyDown(KeyCode.G)) || (vr && right?.thumbstickClicked.wasPressedThisFrame == true))
             {
                 gaze.ToggleDebugRays();
                 Notify(gaze.ShowDebugRays ? "Gaze Debug Rays ON" : "Gaze Debug Rays OFF");
@@ -177,8 +224,8 @@ namespace Hitch.VR
                 }
             }
 
-            // Desktop mouse look
-            if (!vr && !egoWindow.UsesMouse && Input.GetMouseButton(1))
+            // Desktop mouse look (RMB drag or FPS cursor lock)
+            if (!vr && (desktopFpsLocked || (!pointerOverUi && Input.GetMouseButton(1))))
             {
                 Vector3 angles = transform.eulerAngles;
                 float pitch = Mathf.Clamp(Mathf.DeltaAngle(0f, angles.x) - 2.2f * Input.GetAxis("Mouse Y"), -80f, 80f);
@@ -186,16 +233,19 @@ namespace Hitch.VR
                 transform.rotation = Quaternion.Euler(pitch, yaw, 0f);
             }
 
-            // Player horizontal locomotion: left thumbstick in VR (paused while left grip drags ego window), WASD on desktop
+            // Player locomotion: left thumbstick in VR; WASD + Q/E + Scroll Dolly (+ Shift/Ctrl speed) on desktop
             Vector2 moveInput = Vector2.zero;
+            float speedScale = 1f;
             if (vr)
             {
                 if (tracked && !leftGrabbingWindow && left != null)
                     moveInput = left.thumbstick.ReadValue();
             }
-            else
+            else if (!typing)
             {
                 moveInput = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+                if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) speedScale = 2.0f;
+                else if (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) speedScale = 0.4f;
             }
 
             if (moveInput.magnitude > 0.16f)
@@ -203,12 +253,30 @@ namespace Hitch.VR
                 moveInput = Vector2.ClampMagnitude(moveInput, 1f);
                 Vector3 worldDelta = Quaternion.Euler(0f, transform.eulerAngles.y, 0f)
                     * new Vector3(moveInput.x, 0f, moveInput.y)
-                    * (moveSpeed * Time.unscaledDeltaTime);
+                    * (moveSpeed * speedScale * Time.unscaledDeltaTime);
                 MoveWithSliding(worldDelta, vr);
             }
 
-            // Update simulated head-gaze cone, visuals, dwell, and Studio confirmation/staging.
-            gaze.TickGaze(eye, sceneBuilder, phase, gazeLockedBody, confirmOrStagePressed);
+            if (!vr && !typing)
+            {
+                float elevInput = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+                if (Mathf.Abs(elevInput) > 0.01f)
+                    MoveVerticalDesktop(elevInput * (moveSpeed * 0.75f * speedScale * Time.unscaledDeltaTime));
+
+                if (!pointerOverUi)
+                {
+                    float scroll = Input.mouseScrollDelta.y;
+                    if (Mathf.Abs(scroll) > 0.01f)
+                    {
+                        Vector3 dolly = transform.forward * (scroll * 0.28f * speedScale);
+                        MoveWithSliding(new Vector3(dolly.x, 0f, dolly.z), false);
+                        MoveVerticalDesktop(dolly.y);
+                    }
+                }
+            }
+
+            // Update simulated gaze cone (cursor or center on desktop; head pose in VR), visuals, dwell, and Studio confirmation.
+            gaze.TickGaze(eye, sceneBuilder, phase, gazeLockedBody, gazeConfirmPressed, vr, pointerOverUi);
             if (gaze.ConsumeHttpNotice(out string gazeNotice))
                 Notify(gazeNotice);
 
@@ -225,6 +293,21 @@ namespace Hitch.VR
                     controls = "L-Stick: Move    L-Grip on Window: Move Ego    Y: Recall    X: Ego    LT: HUD    R-Stick: Rays";
                 xr.Display(tracked ? $"{BuildStatusText()}\n{controls}" : "Waiting for headset tracking...");
             }
+            else if (desktopPanel != null)
+            {
+                string liveNotice = Time.unscaledTime < noticeUntil ? notice : "";
+                desktopPanel.SyncRuntimeState(phase, phaseDetail, simTime, turn, activeSkills, gazeLockedLabel, liveNotice, desktopFpsLocked);
+            }
+        }
+
+        private void MoveVerticalDesktop(float dy)
+        {
+            if (Mathf.Abs(dy) < 1e-5f) return;
+            const int worldMask = 1 << 0;
+            Vector3 next = transform.position + new Vector3(0f, dy, 0f);
+            next.y = Mathf.Clamp(next.y, 0.45f, 2.60f);
+            if (!Physics.CheckSphere(next, playerRadius, worldMask))
+                transform.position = next;
         }
 
         private void MoveWithSliding(Vector3 delta, bool vr)
@@ -348,19 +431,9 @@ namespace Hitch.VR
             return string.IsNullOrEmpty(detail) ? head : $"{head}\n{detail}";
         }
 
-        private void OnGUI()
-        {
-            if (xr != null || !hudVisible) return;
-            float width = Mathf.Min(Screen.width - 24f, 1040f);
-            string actionHint = phase == "waiting_for_gaze"
-                ? "Space/Enter: Confirm Gaze & Run"
-                : "Space/Enter: Stage Seed 7 Gaze";
-            string footer = $"WASD: Move    RMB: Look    {actionHint}    T: Dwell    G: Rays    V: Ego    R: Reset    H: HUD    F8: VR";
-            GUI.Box(new Rect((Screen.width - width) * 0.5f, Screen.height - 104f, width, 92f), $"{BuildStatusText()}\n{footer}");
-        }
-
         private void OnDestroy()
         {
+            SetDesktopFpsLock(false);
             xr?.Dispose();
             if (beamMaterial != null) Destroy(beamMaterial);
         }
